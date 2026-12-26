@@ -22,6 +22,10 @@ import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.exception.KvStorageException;
 import org.apache.fluss.lake.iceberg.IcebergLakeStorage;
+import org.apache.fluss.lake.iceberg.lookup.HistoricalPartitionIndex;
+import org.apache.fluss.lake.iceberg.lookup.IcebergScanBasedTableLookuper;
+import org.apache.fluss.lake.iceberg.lookup.PersistentSnapshotPartitionIndex;
+import org.apache.fluss.lake.iceberg.lookup.RocksDbSnapshotPartitionIndex;
 import org.apache.fluss.lake.iceberg.utils.IcebergCatalogUtils;
 import org.apache.fluss.lake.lakestorage.LakeTableLookuper;
 import org.apache.fluss.lake.lakestorage.LakeTableLookuper.LookupContext;
@@ -42,8 +46,11 @@ import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
 
 import org.apache.iceberg.DataFile;
+import org.apache.iceberg.DataOperations;
 import org.apache.iceberg.DeleteFile;
+import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.RewriteFiles;
 import org.apache.iceberg.RowDelta;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
@@ -53,6 +60,7 @@ import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.SupportsNamespaces;
 import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.Record;
+import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.WriteResult;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.AfterEach;
@@ -61,8 +69,10 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -71,6 +81,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.apache.fluss.lake.iceberg.utils.IcebergConversions.toIceberg;
 import static org.apache.iceberg.types.Types.NestedField.optional;
@@ -288,6 +299,107 @@ class IcebergScanBasedTableLookuperTest {
                     .isInstanceOf(KvStorageException.class)
                     .hasMessageContaining("Multiple live rows");
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"hash", "rocksdb"})
+    void testPersistentIndexWithPhysicalRewriteAndLateChanges(String engine) throws Exception {
+        append(FIRST_PARTITION, record(1, FIRST_PARTITION, "initial"));
+        Path indexDirectory = warehouse.toPath().resolve("persistent-index");
+        Context creation = context(KvFormat.COMPACTED, LakeLookupMode.SCAN);
+        LookupContext lookup = lookupContext(FIRST_PARTITION, new ArrayList<>());
+        try (HistoricalPartitionIndex index = persistentIndex(indexDirectory, engine);
+                LakeTableLookuper lookuper =
+                        new IcebergScanBasedTableLookuper(
+                                lakeConfig, TABLE_PATH, creation.tableConfig(), index, () -> {})) {
+            assertValue(
+                    lookuper.lookup(key(1), lookup),
+                    KvFormat.COMPACTED,
+                    1,
+                    FIRST_PARTITION,
+                    "initial");
+            assertThat(lookuper.lookup(key(99), lookup)).isNull();
+            assertThat(index.statistics()).contains("builds=1", "negativeHits=1");
+        }
+
+        // A real Iceberg REPLACE commit changes data-file identity but not logical rows.
+        Set<DataFile> oldFiles = new HashSet<>();
+        try (CloseableIterable<FileScanTask> tasks = table.newScan().planFiles()) {
+            for (FileScanTask task : tasks) {
+                oldFiles.add(task.file().copy());
+            }
+        }
+        WriteResult rewritten;
+        try (GenericRecordDeltaWriter writer = writer(FIRST_PARTITION)) {
+            writer.write(record(1, FIRST_PARTITION, "initial"));
+            rewritten = writer.complete();
+        }
+        assertThat(rewritten.deleteFiles()).isEmpty();
+        RewriteFiles rewrite = table.newRewrite();
+        oldFiles.forEach(rewrite::deleteFile);
+        for (DataFile file : rewritten.dataFiles()) {
+            rewrite.addFile(file);
+        }
+        rewrite.commit();
+        table.refresh();
+        assertThat(table.currentSnapshot().operation()).isEqualTo(DataOperations.REPLACE);
+
+        try (HistoricalPartitionIndex index = persistentIndex(indexDirectory, engine);
+                LakeTableLookuper lookuper =
+                        new IcebergScanBasedTableLookuper(
+                                lakeConfig, TABLE_PATH, creation.tableConfig(), index, () -> {});
+                LakeTableLookuper otherJob =
+                        new IcebergScanBasedTableLookuper(
+                                lakeConfig, TABLE_PATH, creation.tableConfig(), index, () -> {})) {
+            assertValue(
+                    lookuper.lookup(key(1), lookup),
+                    KvFormat.COMPACTED,
+                    1,
+                    FIRST_PARTITION,
+                    "initial");
+            assertValue(
+                    otherJob.lookup(key(1), lookup),
+                    KvFormat.COMPACTED,
+                    1,
+                    FIRST_PARTITION,
+                    "initial");
+            assertThat(index.statistics()).contains("builds=0", "compactionReuses=2");
+
+            try (GenericRecordDeltaWriter writer = writer(FIRST_PARTITION)) {
+                writer.delete(record(1, FIRST_PARTITION, "initial"));
+                writer.write(record(1, FIRST_PARTITION, "updated"));
+                commit(writer.complete());
+            }
+            assertValue(
+                    lookuper.lookup(key(1), lookup),
+                    KvFormat.COMPACTED,
+                    1,
+                    FIRST_PARTITION,
+                    "updated");
+            assertValue(
+                    otherJob.lookup(key(1), lookup),
+                    KvFormat.COMPACTED,
+                    1,
+                    FIRST_PARTITION,
+                    "updated");
+            assertThat(index.statistics()).contains("builds=1");
+
+            try (GenericRecordDeltaWriter writer = writer(FIRST_PARTITION)) {
+                writer.delete(record(1, FIRST_PARTITION, "updated"));
+                commit(writer.complete());
+            }
+            assertThat(lookuper.lookup(key(1), lookup)).isNull();
+            assertThat(otherJob.lookup(key(1), lookup)).isNull();
+            assertThat(index.statistics()).contains("builds=2");
+        }
+    }
+
+    private static HistoricalPartitionIndex persistentIndex(Path path, String engine) {
+        if ("rocksdb".equals(engine)) {
+            return new RocksDbSnapshotPartitionIndex(
+                    path, 64L * 1024 * 1024, Duration.ofHours(1), 8L * 1024 * 1024, 10);
+        }
+        return new PersistentSnapshotPartitionIndex(path, 64L * 1024 * 1024, Duration.ofHours(1));
     }
 
     private LakeTableLookuperManager manager() {
