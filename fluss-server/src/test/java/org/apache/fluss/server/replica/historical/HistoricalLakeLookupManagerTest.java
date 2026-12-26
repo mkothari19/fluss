@@ -21,9 +21,15 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.MemorySize;
 import org.apache.fluss.config.TableConfig;
+import org.apache.fluss.exception.LakeStorageNotConfiguredException;
+import org.apache.fluss.lake.lakestorage.LakeCatalog;
+import org.apache.fluss.lake.lakestorage.LakeStorage;
+import org.apache.fluss.lake.lakestorage.LakeStoragePlugin;
 import org.apache.fluss.lake.lakestorage.LakeTableLookuper;
 import org.apache.fluss.lake.lakestorage.LakeTableLookuperManager;
 import org.apache.fluss.lake.lakestorage.LakeTableLookuperManager.LookupCacheOptions;
+import org.apache.fluss.lake.source.LakeSource;
+import org.apache.fluss.lake.writer.LakeTieringFactory;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.LakeLookupMode;
@@ -34,6 +40,7 @@ import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.plugin.PluginManager;
 import org.apache.fluss.server.entity.LookupDataForBucket;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.utils.FlussPaths;
@@ -42,12 +49,15 @@ import com.github.benmanes.caffeine.cache.Scheduler;
 import com.github.benmanes.caffeine.cache.Ticker;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.io.RandomAccessFile;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -468,6 +478,175 @@ class HistoricalLakeLookupManagerTest {
                 .containsEntry("datalake.paimon.warehouse", "new-warehouse");
     }
 
+    @Test
+    void testRoutesHistoricalLookupToIcebergPlugin() throws Exception {
+        Configuration icebergConf = icebergConf();
+        TestingIcebergStoragePlugin plugin = new TestingIcebergStoragePlugin(true);
+        TableInfo tableInfo = icebergTableInfo();
+        try (HistoricalLakeLookupManager manager = createManager(icebergConf, plugin)) {
+            manager.startup(NO_OP_SCHEDULER);
+            assertThat(manager.hasLookuperManager()).isTrue();
+
+            assertThat(lookup(manager, tableInfo)).hasSize(1).first().isEqualTo(new byte[] {1});
+            assertThat(lookup(manager, tableInfo)).hasSize(1).first().isEqualTo(new byte[] {1});
+
+            assertThat(plugin.sharedManager.createdLookupers).hasSize(1);
+            assertThat(plugin.sharedManager.createdLookupers.get(0).lookupContexts).hasSize(2);
+            assertThat(plugin.sharedManager.lastTablePath).isEqualTo(tableInfo.getLakeTablePath());
+            assertThat(plugin.sharedManager.lastContext.tableConfig().getHistoricalLookupMode())
+                    .isEqualTo(LakeLookupMode.SCAN);
+            assertThat(plugin.sharedManager.lastContext.lakeConfiguration().toMap())
+                    .containsEntry("warehouse", "iceberg-warehouse");
+            assertThat(manager.cachedTableCount()).isOne();
+
+            manager.invalidateTableLookuper(tableInfo.getTableId());
+            assertThat(plugin.sharedManager.createdLookupers.get(0).closed).isTrue();
+            lookup(manager, tableInfo);
+            assertThat(plugin.sharedManager.createdLookupers).hasSize(2);
+        }
+        assertThat(plugin.sharedManager.closeCount).isOne();
+        assertThat(plugin.sharedManager.createdLookupers).allMatch(lookuper -> lookuper.closed);
+    }
+
+    @Test
+    void testIcebergRejectsSstMode() {
+        Configuration icebergConf = icebergConf();
+        TestingIcebergStoragePlugin plugin = new TestingIcebergStoragePlugin(true);
+        Configuration tableConf = new Configuration();
+        tableConf.set(ConfigOptions.TABLE_DATALAKE_FORMAT, DataLakeFormat.ICEBERG);
+        tableConf.set(
+                ConfigOptions.TABLE_DATALAKE_HISTORICAL_PARTITION_LOOKUP_MODE, LakeLookupMode.SST);
+        try (HistoricalLakeLookupManager manager = createManager(icebergConf, plugin)) {
+            manager.startup(NO_OP_SCHEDULER);
+            assertThatThrownBy(
+                            () ->
+                                    manager.createLakeTableLookuper(
+                                            PARTITION_TABLE_INFO.getTablePath(),
+                                            new TableConfig(tableConf),
+                                            "sst",
+                                            icebergConf))
+                    .isInstanceOf(UnsupportedOperationException.class)
+                    .hasMessageContaining("requires SCAN mode");
+            assertThat(plugin.sharedManager.createdLookupers).isEmpty();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testIcebergWithoutLookupCapablePluginDoesNotFailStartup(boolean installOldPlugin) {
+        Configuration icebergConf = icebergConf();
+        TestingIcebergStoragePlugin oldPlugin =
+                installOldPlugin ? new TestingIcebergStoragePlugin(false) : null;
+        try (HistoricalLakeLookupManager manager = createManager(icebergConf, oldPlugin)) {
+            manager.startup(NO_OP_SCHEDULER);
+            assertThat(manager.hasLookuperManager()).isFalse();
+            assertThatThrownBy(() -> lookup(manager, icebergTableInfo()))
+                    .isInstanceOf(LakeStorageNotConfiguredException.class)
+                    .hasMessageContaining("compatible lake storage plugin");
+        }
+    }
+
+    @Test
+    void testChangingLakeFormatUsesCorrectLookuperManager() throws Exception {
+        Configuration paimonConf = conf();
+        Configuration icebergConf = icebergConf();
+        TestingIcebergStoragePlugin plugin = new TestingIcebergStoragePlugin(true);
+        TableInfo tableInfo = icebergTableInfo();
+        try (HistoricalLakeLookupManager manager = createManager(paimonConf, plugin)) {
+            manager.startup(NO_OP_SCHEDULER);
+            assertThat(manager.hasLookuperManager()).isTrue();
+            assertThat(plugin.sharedManager).isNull();
+
+            manager.reconfigure(icebergConf);
+            lookup(manager, tableInfo);
+            TestingLakeTableLookuper firstLookuper = plugin.sharedManager.createdLookupers.get(0);
+            assertThat(firstLookuper.closed).isFalse();
+
+            manager.reconfigure(paimonConf);
+            assertThat(manager.hasLookuperManager()).isTrue();
+            assertThat(firstLookuper.closed).isTrue();
+            assertThatThrownBy(() -> lookup(manager, tableInfo))
+                    .isInstanceOf(UnsupportedOperationException.class)
+                    .hasMessageContaining("to match the cluster lake format");
+
+            manager.reconfigure(icebergConf);
+            lookup(manager, tableInfo);
+            assertThat(plugin.sharedManager.createdLookupers).hasSize(2);
+            assertThat(plugin.sharedManager.closeCount).isZero();
+        }
+        assertThat(plugin.sharedManager.closeCount).isOne();
+    }
+
+    @Test
+    void testUnsupportedLakeFormatDoesNotCreateLookuperManager() {
+        Configuration lanceConf = conf();
+        lanceConf.set(ConfigOptions.DATALAKE_FORMAT, DataLakeFormat.LANCE);
+        try (HistoricalLakeLookupManager manager = createManager(lanceConf, null)) {
+            manager.startup(NO_OP_SCHEDULER);
+            assertThat(manager.hasLookuperManager()).isFalse();
+            assertThatThrownBy(() -> lookup(manager, icebergTableInfo()))
+                    .isInstanceOf(UnsupportedOperationException.class)
+                    .hasMessageContaining("only supports Paimon and Iceberg");
+        }
+    }
+
+    private Configuration icebergConf() {
+        Configuration icebergConf = conf();
+        icebergConf.set(ConfigOptions.DATALAKE_FORMAT, DataLakeFormat.ICEBERG);
+        icebergConf.setString("datalake.iceberg.warehouse", "iceberg-warehouse");
+        return icebergConf;
+    }
+
+    private HistoricalLakeLookupManager createManager(
+            Configuration configuration, TestingIcebergStoragePlugin plugin) {
+        PluginManager pluginManager =
+                new PluginManager() {
+                    @Override
+                    public <P> Iterator<P> load(Class<P> service) {
+                        if (plugin != null && service.equals(LakeStoragePlugin.class)) {
+                            return Collections.singletonList(service.cast(plugin)).iterator();
+                        }
+                        return Collections.<P>emptyList().iterator();
+                    }
+                };
+        return new HistoricalLakeLookupManager(
+                configuration,
+                pluginManager,
+                ioTmpDir,
+                DATA_DIR_VOLUME_BYTES,
+                Ticker.systemTicker(),
+                Scheduler.disabledScheduler(),
+                NO_OP_DISK_WRITE_GUARD);
+    }
+
+    private static TableInfo icebergTableInfo() {
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("id", DataTypes.INT())
+                                        .column("ds", DataTypes.STRING())
+                                        .primaryKey("id", "ds")
+                                        .build())
+                        .partitionedBy("ds")
+                        .distributedBy(1, "id")
+                        .property(ConfigOptions.TABLE_DATALAKE_FORMAT, DataLakeFormat.ICEBERG)
+                        .property(ConfigOptions.TABLE_DATALAKE_ENABLED, true)
+                        .property(ConfigOptions.TABLE_AUTO_PARTITION_ENABLED, true)
+                        .property(
+                                ConfigOptions.TABLE_DATALAKE_HISTORICAL_PARTITION_LOOKUP_MODE,
+                                LakeLookupMode.SCAN)
+                        .build();
+        return TableInfo.of(
+                PARTITION_TABLE_INFO.getTablePath(),
+                PARTITION_TABLE_INFO.getTableId(),
+                PARTITION_TABLE_INFO.getSchemaId(),
+                descriptor,
+                PARTITION_TABLE_INFO.getRemoteDataDir(),
+                PARTITION_TABLE_INFO.getCreatedTime(),
+                PARTITION_TABLE_INFO.getModifiedTime());
+    }
+
     private TestingHistoricalLakeLookupManager createTestingManager() {
         TestingHistoricalLakeLookupManager manager = new TestingHistoricalLakeLookupManager(conf());
         manager.startup(NO_OP_SCHEDULER);
@@ -477,6 +656,7 @@ class HistoricalLakeLookupManagerTest {
     private Configuration conf() {
         Configuration conf = new Configuration();
         conf.set(ConfigOptions.DATA_DIR, ioTmpDir.getAbsolutePath());
+        conf.set(ConfigOptions.DATALAKE_FORMAT, DataLakeFormat.PAIMON);
         return conf;
     }
 
@@ -493,9 +673,9 @@ class HistoricalLakeLookupManagerTest {
                 tableBucket, Collections.singletonList(new byte[] {1}), "2024");
     }
 
-    private static void lookup(HistoricalLakeLookupManager manager, TableInfo tableInfo)
+    private static List<byte[]> lookup(HistoricalLakeLookupManager manager, TableInfo tableInfo)
             throws Exception {
-        lookup(manager, tableInfo, tableInfo.getSchemaInfo());
+        return lookup(manager, tableInfo, tableInfo.getSchemaInfo());
     }
 
     private static TableInfo tableInfo(long tableId, int schemaId) {
@@ -509,13 +689,13 @@ class HistoricalLakeLookupManagerTest {
                 PARTITION_TABLE_INFO.getModifiedTime());
     }
 
-    private static void lookup(
+    private static List<byte[]> lookup(
             HistoricalLakeLookupManager manager, TableInfo tableInfo, SchemaInfo schemaInfo)
             throws Exception {
-        lookup(manager, tableInfo, schemaInfo, NO_OP_LOOKUP_METRIC_RECORDER);
+        return lookup(manager, tableInfo, schemaInfo, NO_OP_LOOKUP_METRIC_RECORDER);
     }
 
-    private static void lookup(
+    private static List<byte[]> lookup(
             HistoricalLakeLookupManager manager,
             TableInfo tableInfo,
             SchemaInfo schemaInfo,
@@ -523,7 +703,7 @@ class HistoricalLakeLookupManagerTest {
             throws Exception {
         TableBucket tableBucket = new TableBucket(tableInfo.getTableId(), 1L, 0);
         LookupDataForBucket lookupData = lookupData(tableBucket);
-        manager.lookup(
+        return manager.lookup(
                 lookupData,
                 tableInfo,
                 schemaInfo,
@@ -615,16 +795,82 @@ class HistoricalLakeLookupManagerTest {
         }
     }
 
+    private static final class TestingIcebergStoragePlugin implements LakeStoragePlugin {
+        private final boolean lookupSupported;
+        private TestingLakeTableLookuperManager sharedManager;
+
+        private TestingIcebergStoragePlugin(boolean lookupSupported) {
+            this.lookupSupported = lookupSupported;
+        }
+
+        @Override
+        public String identifier() {
+            return DataLakeFormat.ICEBERG.toString();
+        }
+
+        @Override
+        public LakeStorage createLakeStorage(Configuration configuration) {
+            return new LakeStorage() {
+                @Override
+                public LakeTieringFactory<?, ?> createLakeTieringFactory() {
+                    throw new UnsupportedOperationException("Not used in this test.");
+                }
+
+                @Override
+                public LakeCatalog createLakeCatalog() {
+                    throw new UnsupportedOperationException("Not used in this test.");
+                }
+
+                @Override
+                public LakeSource<?> createLakeSource(
+                        TablePath tablePath, TableConfig tableConfig) {
+                    throw new UnsupportedOperationException("Not used in this test.");
+                }
+
+                @Override
+                public LakeTableLookuperManager createLakeTableLookuperManager(
+                        String ioTmpDir, LookupCacheOptions options) {
+                    if (!lookupSupported) {
+                        return LakeStorage.super.createLakeTableLookuperManager(ioTmpDir, options);
+                    }
+                    assertThat(sharedManager).isNull();
+                    sharedManager = new TestingLakeTableLookuperManager(new File(ioTmpDir));
+                    sharedManager.options = options;
+                    return sharedManager;
+                }
+            };
+        }
+    }
+
     private static final class TestingLakeTableLookuperManager implements LakeTableLookuperManager {
+        private final File lookupDir;
+        private final List<TestingLakeTableLookuper> createdLookupers = new ArrayList<>();
+        private TablePath lastTablePath;
+        private Context lastContext;
         private LookupCacheOptions options;
         private long capacityEvictions;
         private int reconfigureCount;
         private int closeCount;
 
+        private TestingLakeTableLookuperManager() {
+            this(null);
+        }
+
+        private TestingLakeTableLookuperManager(File lookupDir) {
+            this.lookupDir = lookupDir;
+        }
+
         @Override
         public LakeTableLookuper createLakeTableLookuper(TablePath tablePath, Context context) {
-            throw new UnsupportedOperationException(
-                    "Lookuper creation is handled by the test manager.");
+            if (lookupDir == null) {
+                throw new UnsupportedOperationException(
+                        "Lookuper creation is handled by the test manager.");
+            }
+            lastTablePath = tablePath;
+            lastContext = context;
+            TestingLakeTableLookuper lookuper = new TestingLakeTableLookuper(lookupDir, 0L);
+            createdLookupers.add(lookuper);
+            return lookuper;
         }
 
         @Override

@@ -35,6 +35,7 @@ import org.apache.fluss.metadata.DeleteBehavior;
 import org.apache.fluss.metadata.IndexTableInfo;
 import org.apache.fluss.metadata.KafkaTableSchema;
 import org.apache.fluss.metadata.KvFormat;
+import org.apache.fluss.metadata.LakeLookupMode;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.MergeEngineType;
 import org.apache.fluss.metadata.Schema;
@@ -228,15 +229,14 @@ public class TableDescriptorValidation {
         if (!dataLakeFormat.isPresent()) {
             unmetRequirements.add(
                     String.format(
-                            "'%s' must be set to '%s' (currently not set)",
-                            ConfigOptions.TABLE_DATALAKE_FORMAT.key(), DataLakeFormat.PAIMON));
-        } else if (dataLakeFormat.get() != DataLakeFormat.PAIMON) {
+                            "'%s' must be set to 'paimon' or 'iceberg' (currently not set)",
+                            ConfigOptions.TABLE_DATALAKE_FORMAT.key()));
+        } else if (dataLakeFormat.get() != DataLakeFormat.PAIMON
+                && dataLakeFormat.get() != DataLakeFormat.ICEBERG) {
             unmetRequirements.add(
                     String.format(
-                            "'%s' must be set to '%s' (currently '%s')",
-                            ConfigOptions.TABLE_DATALAKE_FORMAT.key(),
-                            DataLakeFormat.PAIMON,
-                            dataLakeFormat.get()));
+                            "'%s' must be set to 'paimon' or 'iceberg' (currently '%s')",
+                            ConfigOptions.TABLE_DATALAKE_FORMAT.key(), dataLakeFormat.get()));
         }
         int partitionKeyCount = tableDescriptor.getPartitionKeys().size();
         if (partitionKeyCount != 1) {
@@ -246,12 +246,57 @@ public class TableDescriptorValidation {
                             partitionKeyCount));
         }
 
+        if (dataLakeFormat.orElse(null) == DataLakeFormat.ICEBERG) {
+            checkIcebergHistoricalPartition(tableDescriptor, tableConf, unmetRequirements);
+        }
+
         if (!unmetRequirements.isEmpty()) {
             throw new InvalidConfigException(
                     String.format(
                             "'%s' has unmet requirements: %s.",
                             ConfigOptions.TABLE_DATALAKE_HISTORICAL_PARTITION_ENABLED.key(),
                             String.join("; ", unmetRequirements)));
+        }
+    }
+
+    private static void checkIcebergHistoricalPartition(
+            TableDescriptor tableDescriptor,
+            Configuration tableConf,
+            List<String> unmetRequirements) {
+        if (tableConf.get(ConfigOptions.TABLE_DATALAKE_HISTORICAL_PARTITION_LOOKUP_MODE)
+                != LakeLookupMode.SCAN) {
+            unmetRequirements.add(
+                    String.format(
+                            "'%s' must be set to SCAN for Iceberg historical partition access",
+                            ConfigOptions.TABLE_DATALAKE_HISTORICAL_PARTITION_LOOKUP_MODE.key()));
+        }
+        if (!tableDescriptor.hasPrimaryKey()) {
+            unmetRequirements.add(
+                    "Iceberg historical partition access requires a primary key table");
+        }
+        if (tableDescriptor.getPartitionKeys().size() == 1) {
+            String partitionKey = tableDescriptor.getPartitionKeys().get(0);
+            RowType rowType = tableDescriptor.getSchema().getRowType();
+            int partitionIndex = rowType.getFieldIndex(partitionKey);
+            if (partitionIndex < 0
+                    || rowType.getTypeAt(partitionIndex).getTypeRoot() != DataTypeRoot.STRING) {
+                unmetRequirements.add(
+                        "Iceberg historical partition access requires a string partition key");
+            }
+            if (tableDescriptor.hasPrimaryKey()) {
+                List<String> primaryKeys = tableDescriptor.getSchema().getPrimaryKeyColumnNames();
+                if (primaryKeys.size() != 2
+                        || !primaryKeys.contains(partitionKey)
+                        || !tableDescriptor.isDefaultBucketKey()) {
+                    unmetRequirements.add(
+                            "Iceberg historical partition access requires one non-partition "
+                                    + "primary-key column as the bucket key");
+                }
+            }
+        }
+        if (tableConf.get(ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED)) {
+            unmetRequirements.add(
+                    "Iceberg historical partition access does not support deletion vectors");
         }
     }
 

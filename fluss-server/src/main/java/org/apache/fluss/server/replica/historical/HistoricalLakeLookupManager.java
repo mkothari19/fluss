@@ -86,9 +86,11 @@ import static org.apache.fluss.utils.Preconditions.checkState;
  * closed after its last lookup releases it. A new required lake snapshot refreshes the cached
  * lookuper in place.
  *
- * <p>One lake-format-specific lookuper manager is initialized after startup directory cleanup, or
- * when Paimon is configured dynamically, and shared by all table lookupers. It owns
- * TabletServer-scoped resources such as Paimon's I/O manager.
+ * <p>A manager for each configured lookup-capable lake format is initialized after startup
+ * directory cleanup or when that format is configured dynamically. It is shared by table lookupers
+ * of that format and owns TabletServer-scoped resources such as Paimon's I/O manager. Managers
+ * remain available until shutdown so changing formats cannot close resources used by in-flight
+ * lookups.
  *
  * <p>Lookup files share one server-level disk budget. Files are evicted independently of the number
  * of cached table lookupers.
@@ -115,7 +117,8 @@ class HistoricalLakeLookupManager implements AutoCloseable {
     private volatile Configuration conf;
     private volatile long lakeConfigVersion;
     private final @Nullable PluginManager pluginManager;
-    private volatile @Nullable LakeTableLookuperManager lookuperManager;
+    private final ConcurrentMap<DataLakeFormat, LakeTableLookuperManager> lookuperManagers =
+            new ConcurrentHashMap<>();
     // Acquisitions may run concurrently. Lifecycle changes exclude new acquisitions, while
     // in-flight lookups release their table lookupers independently.
     private final ReentrantReadWriteLock lifecycleLock = new ReentrantReadWriteLock();
@@ -232,7 +235,7 @@ class HistoricalLakeLookupManager implements AutoCloseable {
                                 + historicalLookupCacheRootDir,
                         e);
             }
-            lookuperManager = createLookuperManager(conf);
+            initializeLookuperManager(conf);
             scheduler.schedule(
                     LOOKUP_CACHE_DISK_SIZE_TASK_NAME,
                     this::updateLookupCacheDiskSize,
@@ -276,15 +279,15 @@ class HistoricalLakeLookupManager implements AutoCloseable {
 
     @Override
     public void close() {
-        LakeTableLookuperManager manager;
+        List<LakeTableLookuperManager> managers;
         lifecycleLock.writeLock().lock();
         try {
             if (closed) {
                 return;
             }
             closed = true;
-            manager = lookuperManager;
-            lookuperManager = null;
+            managers = new ArrayList<>(lookuperManagers.values());
+            lookuperManagers.clear();
         } finally {
             lifecycleLock.writeLock().unlock();
         }
@@ -293,7 +296,9 @@ class HistoricalLakeLookupManager implements AutoCloseable {
             lakeTableLookupers.cleanUp();
             requiredLakeSnapshotIds.clear();
         } finally {
-            IOUtils.closeQuietly(manager, "historical lake lookuper manager");
+            for (LakeTableLookuperManager manager : managers) {
+                IOUtils.closeQuietly(manager, "historical lake lookuper manager");
+            }
         }
     }
 
@@ -315,13 +320,15 @@ class HistoricalLakeLookupManager implements AutoCloseable {
 
     /** Returns the cumulative number of files evicted by the shared disk-space budget. */
     long fileCacheCapacityEvictions() {
-        LakeTableLookuperManager manager = lookuperManager;
-        return manager == null ? 0L : manager.fileCacheCapacityEvictions();
+        return lookuperManagers.values().stream()
+                .mapToLong(LakeTableLookuperManager::fileCacheCapacityEvictions)
+                .sum();
     }
 
     @VisibleForTesting
     boolean hasLookuperManager() {
-        return lookuperManager != null;
+        DataLakeFormat format = conf.get(ConfigOptions.DATALAKE_FORMAT);
+        return format != null && lookuperManagers.containsKey(format);
     }
 
     @VisibleForTesting
@@ -356,11 +363,14 @@ class HistoricalLakeLookupManager implements AutoCloseable {
                             conf.get(
                                     ConfigOptions
                                             .SERVER_HISTORICAL_PARTITION_LOOKUPER_CACHE_EXPIRE_AFTER_ACCESS));
-            if (started && lakeConfigChanged && lookuperManager == null) {
-                lookuperManager = createLookuperManager(newConf);
+            if (started && lakeConfigChanged) {
+                initializeLookuperManager(newConf);
             }
-            if ((cacheLimitChanged || expirationChanged) && lookuperManager != null) {
-                lookuperManager.reconfigure(new LookupCacheOptions(newMaxDiskBytes, newExpiration));
+            if (cacheLimitChanged || expirationChanged) {
+                LookupCacheOptions options = new LookupCacheOptions(newMaxDiskBytes, newExpiration);
+                for (LakeTableLookuperManager manager : lookuperManagers.values()) {
+                    manager.reconfigure(options);
+                }
             }
             // Publish the configuration before its version. A lookup that observes the new version
             // must also observe the matching configuration snapshot.
@@ -429,11 +439,23 @@ class HistoricalLakeLookupManager implements AutoCloseable {
             throw new LakeStorageNotConfiguredException(
                     "Historical lookup requires cluster lake storage to be configured.");
         }
-        if (dataLakeFormat != DataLakeFormat.PAIMON) {
+        if (!supportsHistoricalLookup(dataLakeFormat)) {
             throw new UnsupportedOperationException(
                     String.format(
-                            "Historical lookup only supports Paimon lake storage, but cluster uses %s.",
+                            "Historical lookup only supports Paimon and Iceberg lake storage, but cluster uses %s.",
                             dataLakeFormat));
+        }
+        if (tableConfig.getDataLakeFormat().isPresent()
+                && tableConfig.getDataLakeFormat().get() != dataLakeFormat) {
+            throw new UnsupportedOperationException(
+                    String.format(
+                            "Historical lookup requires the table lake format %s to match the cluster lake format %s.",
+                            tableConfig.getDataLakeFormat().get(), dataLakeFormat));
+        }
+        if (dataLakeFormat == DataLakeFormat.ICEBERG
+                && tableConfig.getHistoricalLookupMode() != LakeLookupMode.SCAN) {
+            throw new UnsupportedOperationException(
+                    "Iceberg historical point lookup requires SCAN mode.");
         }
 
         Map<String, String> lakeProperties = extractLakeProperties(clusterConf);
@@ -442,10 +464,12 @@ class HistoricalLakeLookupManager implements AutoCloseable {
                     "Historical lookup requires cluster lake storage properties to be configured.");
         }
 
-        LakeTableLookuperManager manager = lookuperManager;
+        LakeTableLookuperManager manager = lookuperManagers.get(dataLakeFormat);
         if (manager == null) {
             throw new LakeStorageNotConfiguredException(
-                    "Historical lake lookuper manager has not been initialized.");
+                    String.format(
+                            "Historical lake lookuper manager has not been initialized for %s. Ensure the TabletServer has a compatible lake storage plugin.",
+                            dataLakeFormat));
         }
         return manager.createLakeTableLookuper(
                 tablePath,
@@ -456,25 +480,53 @@ class HistoricalLakeLookupManager implements AutoCloseable {
                         diskWriteGuard));
     }
 
+    private static boolean supportsHistoricalLookup(@Nullable DataLakeFormat format) {
+        return format == DataLakeFormat.PAIMON || format == DataLakeFormat.ICEBERG;
+    }
+
+    // Called under the lifecycle write lock.
+    private void initializeLookuperManager(Configuration configuration) {
+        DataLakeFormat format = configuration.get(ConfigOptions.DATALAKE_FORMAT);
+        if (!supportsHistoricalLookup(format) || lookuperManagers.containsKey(format)) {
+            return;
+        }
+        LakeTableLookuperManager manager = createLookuperManager(configuration);
+        if (manager != null) {
+            lookuperManagers.put(format, manager);
+        }
+    }
+
     @VisibleForTesting
     @Nullable
     LakeTableLookuperManager createLookuperManager(Configuration configuration) {
         DataLakeFormat dataLakeFormat = configuration.get(ConfigOptions.DATALAKE_FORMAT);
         Map<String, String> lakeProperties = extractLakeProperties(configuration);
-        if (dataLakeFormat != DataLakeFormat.PAIMON || lakeProperties == null) {
+        if (!supportsHistoricalLookup(dataLakeFormat) || lakeProperties == null) {
             return null;
         }
-        LakeStoragePlugin lakeStoragePlugin =
-                LakeStoragePluginSetUp.fromDataLakeFormat(dataLakeFormat.toString(), pluginManager);
-        LakeStorage lakeStorage =
-                lakeStoragePlugin.createLakeStorage(Configuration.fromMap(lakeProperties));
-        return lakeStorage.createLakeTableLookuperManager(
-                historicalLookupCacheRootDir.getAbsolutePath(),
-                new LookupCacheOptions(
-                        lookupCacheMaxDiskBytes,
-                        configuration.get(
-                                ConfigOptions
-                                        .SERVER_HISTORICAL_PARTITION_LOOKUPER_CACHE_EXPIRE_AFTER_ACCESS)));
+        try {
+            LakeStoragePlugin lakeStoragePlugin =
+                    LakeStoragePluginSetUp.fromDataLakeFormat(
+                            dataLakeFormat.toString(), pluginManager);
+            LakeStorage lakeStorage =
+                    lakeStoragePlugin.createLakeStorage(Configuration.fromMap(lakeProperties));
+            return lakeStorage.createLakeTableLookuperManager(
+                    historicalLookupCacheRootDir.getAbsolutePath(),
+                    new LookupCacheOptions(
+                            lookupCacheMaxDiskBytes,
+                            configuration.get(
+                                    ConfigOptions
+                                            .SERVER_HISTORICAL_PARTITION_LOOKUPER_CACHE_EXPIRE_AFTER_ACCESS)));
+        } catch (UnsupportedOperationException e) {
+            if (dataLakeFormat != DataLakeFormat.ICEBERG) {
+                throw e;
+            }
+            // Iceberg tiering deployments may not have a lookup-capable plugin on the TabletServer.
+            // Keep ordinary table operations available; an attempted historical lookup fails
+            // explicitly instead of falling back to a different format or returning a false miss.
+            LOG.warn("Iceberg historical lookup is unavailable on this TabletServer.", e);
+            return null;
+        }
     }
 
     private static boolean hasLakeConfigChanged(Configuration currentConf, Configuration newConf) {

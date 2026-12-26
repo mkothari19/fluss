@@ -52,7 +52,7 @@ class HistoricalPartitionTableValidationTest {
                         "'table.datalake.historical-partition.enabled' has unmet requirements: "
                                 + "'table.auto-partition.enabled' must be set to true; "
                                 + "'table.datalake.enabled' must be set to true; "
-                                + "'table.datalake.format' must be set to 'paimon' "
+                                + "'table.datalake.format' must be set to 'paimon' or 'iceberg' "
                                 + "(currently not set); "
                                 + "the table must define exactly one partition key (found 0).");
 
@@ -64,7 +64,7 @@ class HistoricalPartitionTableValidationTest {
                         .property(ConfigOptions.TABLE_REPLICATION_FACTOR, 1)
                         .property(ConfigOptions.TABLE_AUTO_PARTITION_ENABLED, true)
                         .property(ConfigOptions.TABLE_DATALAKE_ENABLED, true)
-                        .property(ConfigOptions.TABLE_DATALAKE_FORMAT, DataLakeFormat.ICEBERG)
+                        .property(ConfigOptions.TABLE_DATALAKE_FORMAT, DataLakeFormat.HUDI)
                         .property(ConfigOptions.TABLE_DATALAKE_HISTORICAL_PARTITION_ENABLED, true)
                         .build();
 
@@ -77,8 +77,8 @@ class HistoricalPartitionTableValidationTest {
                 .isInstanceOf(InvalidConfigException.class)
                 .hasMessage(
                         "'table.datalake.historical-partition.enabled' has unmet requirements: "
-                                + "'table.datalake.format' must be set to 'paimon' "
-                                + "(currently 'iceberg'); "
+                                + "'table.datalake.format' must be set to 'paimon' or 'iceberg' "
+                                + "(currently 'hudi'); "
                                 + "the table must define exactly one partition key (found 0).");
     }
 }
